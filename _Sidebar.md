@@ -7,5 +7,5 @@
 ### 项目
 
 - [源码](https://github.com/happyme531/rknpu2_matmul_open)
-- [MM/BMM 接口](https://github.com/happyme531/rknpu2_matmul_open/blob/main/MM.md)
+- [MM/BMM 接口](https://github.com/happyme531/rknpu2_matmul_open/blob/main/docs/MM.md)
 - [环境变量](https://github.com/happyme531/rknpu2_matmul_open/blob/main/ENV.md)

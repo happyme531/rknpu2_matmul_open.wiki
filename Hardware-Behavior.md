@@ -690,7 +690,7 @@ B 流量     ≈ ceil(M / Mtile) × K × N × sizeof(weight)
 
 ## 14. 公开实现与规范
 
-- [本库源码](https://github.com/happyme531/rknpu2_matmul_open)及 [MM/BMM 接口说明](https://github.com/happyme531/rknpu2_matmul_open/blob/main/MM.md)。
+- [本库源码](https://github.com/happyme531/rknpu2_matmul_open)及 [MM/BMM 接口说明](https://github.com/happyme531/rknpu2_matmul_open/blob/main/docs/MM.md)。
 - [Rockchip RK3588 TRM Part 1](https://dl.khadas.com/products/edge2/datasheet/rockchip-rk3588-trm-v1.0-part1.pdf)与 [Part 2](https://dl.khadas.com/products/edge2/datasheet/rockchip-rk3588-trm-v1.0-part2.pdf)，由 Khadas 托管。
 - [RKNPU 驱动 PC 提交实现](https://github.com/allbilly/rknpu_driver/blob/main/rknpu_job.c)。本文的驱动细节以该实现为检查入口，其他版本应重新核对。
 - [Mesa Rocket 后端](https://github.com/chaotic-cx/mesa-mirror/tree/main/src/gallium/drivers/rocket)及其寄存器定义。
