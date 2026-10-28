@@ -42,7 +42,7 @@ DDR ─> DPU_RDMA（MRDMA/BRDMA/NRDMA/ERDMA 读第二操作数）───> DPU�
   "卷积 + DPU 后处理" 或 "DPU 单独做逐元素/归约"。**[代码]**
 - 矩阵乘 `A[M,K] @ B[K,N]` 按 1×1 卷积执行：feature 的空间维放 M，通道放 K；
   N 个 1×1×K kernel 就是 B。**[板测]**
-- DPU 有两种主数据来源：
+- 在普通 GEMM 和 offline 配置中，DPU 有两种主数据来源：
   - **flying**（`DPU_FEATURE_MODE_CFG.flying_mode=0`）：主数据来自同一 task 的 CORE 输出；
   - **offline**（`flying_mode=1`，同时 `RDMA_FEATURE_MODE_CFG` bit0=1）：主数据由 MRDMA
     从 DDR 读。此时 task 只开 DPU+DPU_RDMA，CNA/CORE 空闲。**[板测]**
@@ -366,7 +366,7 @@ size_e_0/1/2    = surf_per_atomic - 1                    # BS_OW_CFG[4:2]/[7:5]/
 
 ### 6.1 精度与模式
 
-- `CNA_CONV_CON1 [9:7] proc / [6:4] in` 与 `CORE_MISC_CFG [10:8]` 必须一致：
+- 常规 CNA/CORE GEMM 中，`CNA_CONV_CON1 [9:7] proc / [6:4] in` 与 `CORE_MISC_CFG [10:8]` 必须一致：
   INT8=0、FP16=2、BF16=3、INT4=6、TF32=7。例如 FP16 配置为 `0x120`，BF16 为 `0x1b0`。**[板测]**
 - `CONV_CON1 bit29 group_line_off`：normal A 置 1；native A 在 full-M 时为 0，split-M 时为 1。
   TRM 说它"只影响效率"，但它与下面 DMA stride 的组合是配套的，不能单独改。**[板测]**
@@ -395,11 +395,12 @@ size_e_0/1/2    = surf_per_atomic - 1                    # BS_OW_CFG[4:2]/[7:5]/
 - `WEIGHT_SIZE0 = row_bytes*Ntile`，`WEIGHT_SIZE1 = row_bytes`（19 bit），
   `WEIGHT_SIZE2 = (1<<24)|(1<<16)|Ntile`（kernels 14 bit）。已有单 task 样本覆盖 N=8128；这不表示所有 dtype、K 和布局都支持该 N。**[板测]**
 - `FC_DATA_SIZE0 = DATA_SIZE0`，`FC_DATA_SIZE1 = align K`。**[代码]**
-- `DMA_CON0 = 0x000f000f`（burst 16）在所测配置中表现最好；`0x7` 更慢，更大的值未观察到收益。**[板测]**
+- 普通 dense GEMM 的 `DMA_CON0 = 0x000f000f`（burst 16）在所测配置中表现最好；
+  `0x7` 更慢，更大的值未观察到收益。FC skip 的专用配置见 6.7。**[板测]**
 
 ### 6.3 CBUF
 
-- 每核 **12 bank × 32 KiB**；不能用某个位域示例的 bank 数替代实际预算。
+- 每核 **12 bank × 32 KiB**；不能用某个位域示例的 bank 数替代实际预算。常规 GEMM 中，
   `CBUF_CON0 = (weight_banks << 4) | data_banks`，两者之和为 12。例如 `0x84` 表示 4 个 data bank、8 个 weight bank。**[板测]**
 - 1 个 entry = 64 字节，1 bank = 512 entries。`CBUF_CON1.data_entries` 是一个 feature 行（native 时是整个 tile）占的 entry 数。**[推断]**
 - weight 侧至少要放下一个输出通道组：INT8 为 `ceil(K*32/32K)` bank，FP16 为 `ceil(K*2*32/32K)` bank，
@@ -433,10 +434,101 @@ TRM 定义是"卷积开始前需要缓冲的行数"。实测：**[板测]**
 - 压缩权重可由本库创建并用于已验证的多核 N 分片；压缩布局按分片准备，
   首次使用新分片时需计入准备开销。**[板测]**
 
-### 6.7 未验证的功能
+### 6.7 FC zero-skip：激活跳零的专用 CNA→DPU 路径
 
-FC zero-skip（`FC_CON0/1/2`，TRM 要求 DPU `conv_mode=3`、BS bypass 等配合）、deconv、dilation、
-pad、`surf_mode`（0–3 性能相同；在 native A 下 2/3 会静默出错）。**[TRM]/[板测负结果]**
+FC skip 在运行时按**激活值**跳过对应权重的读取，独立于 6.6 的 DCOMP 权重解压。
+已验证的任务启用 CNA 和 DPU，PC 尾 `op_en=0x9`，由 DPU/BN 计算结果，CORE MAC
+不参与。INT8→INT32 与 FP16 均已通过 `A[1,K] @ B[K,16]` 的数值对照，
+K 覆盖 32/64/128；INT8 的连续性能测量另外覆盖 K1024/K2560。
+**[板测，2026-10-27/28]**
+
+这条路径可以显著减少读流量，但当前布局只有在激活高度稀疏时才获得有限的延迟收益。
+它需要完整的几何、权重布局和 BN 配置，不能只在普通 GEMM 上设置 `FC_SKIP_EN`。
+
+#### 配置与布局
+
+输入为连续的 INT8 或 FP16 向量。每个 K 对应一行 **64 bytes** 的权重：
+INT8 使用 `[K,64]`，FP16 使用 `[K,32]`，前 16 列有效，其余填零；输出读取前
+16 个 INT32 或 FP16。INT8 权重存储为有效矩阵的 4 倍，FP16 为 2 倍。**[板测]**
+
+| 寄存器/字段 | 已验证值 | 含义 |
+|---|---|---|
+| `CNA_FC_CON0 (0x1060)` | `0x1` | bit0 启用跳值，`[31:16]` 跳过值为 0 |
+| `CNA_FC_CON1/2 (0x1064/0x1074)` | `0 / 0` | 本配置的两个 offset 均为 0 |
+| `CNA_CBUF_CON0 (0x1040)` | `0x1a1` | data bank 1、weight bank 10、FC data bank 1 |
+| `CNA_DCOMP_CTRL (0x1100)` | `0` | raw 权重输入，关闭 DCOMP |
+| `CNA_DMA_CON0 (0x1078)` | `0x0003000f` | weight burst 4 beat、feature burst 16 beat |
+| `DPU_FEATURE_MODE_CFG (0x400c)` | `0x1fc` | `conv_mode=3` |
+| `DPU_BS_CFG (0x4040)` | `0x53` | BS bypass |
+| `DPU_BN_CFG (0x4060)` | `0x30040` | ALU source 0、ALU algorithm 3、ReLU bypass |
+| `DPU_BN_MUL_CFG (0x4068)` | `0x1` | MUL source 1 |
+| `DPU_EW_CFG (0x4070)` | `0x383` | EW/LUT bypass |
+| `DPU_DATA_FORMAT (0x4010)` | INT8 路径 `0x80000000`；FP16 路径 `0x48000002` | 分别输出 INT32/FP16 |
+| PC 尾 `op_en` | `0x9` | CNA+DPU |
+
+在该 FC 配置中，weight burst 与跳零的地址步进配套：4/8/16 beat 分别对应
+64/128/256 bytes。64-byte 权重行沿用普通 GEMM 的 16-beat weight burst 会导致
+结果错误。连续 INT8 任务在**写入 FC body 之前**设置 `CNA_S_POINTER (0x1004)=0x3e`，
+并在 DPU 配置前设置 `DPU_S_POINTER (0x4004)=0x3e`，清理并选择 ping-pong 寄存器组。
+该顺序已通过 dense/FC 交错、无逐调用 reset 的稳态验证。**[板测]**
+
+#### 读流量与性能
+
+以下为 RK3588 core0、kernel 6.1.118-zt、rknpu 0.9.8；CPU 固定 2.4 GHz、
+NPU 1 GHz、DDR 2112 MHz。输入与权重为固定种子的 INT8 数据，比较相同的
+`M1/K2560/N16` 数学结果。dense 使用原生 N32/K32 权重，FC 使用上述 64-byte 行。
+**[板测，2026-10-28]**
+
+每组预热后运行 30 轮 ABBA/BAAB，每方法保留 60 个调用样本；时长为中位数，
+包含输入拷贝/同步、提交、输出同步/拷贝，静态权重预先准备，不含分配、reset、
+A8 量化和 dequant。NPU 读流量通过 NoC `FILT_BYTE` 计数器另测，每方法 20 次，
+包含命令、激活和权重读取。KB 为十进制，加速比为 dense/FC 时长之比。
+
+| 激活零比例 | dense / µs | FC / µs | 加速比 | dense 读量 / KB | FC 读量 / KB |
+|---|---:|---:|---:|---:|---:|
+| 0% | 24.208 | 39.958 | 0.61 | 85.120 | 167.056 |
+| 50% | 24.208 | 29.750 | 0.81 | 85.120 | 85.136 |
+| 75% | 24.792 | 25.375 | 0.98 | 85.120 | 44.176 |
+| 90% | 24.792 | 21.584 | 1.15 | 85.120 | 19.664 |
+| 98.984% | 24.792 | 19.833 | 1.25 | 85.120 | 4.944 |
+| 100% | 24.792 | 19.542 | 1.27 | 85.120 | 3.280 |
+
+当前 dense 的物理权重每 K 占 32 bytes，FC 占 64 bytes，50% 零才抵消填充的
+额外读量。90% 零时省 76.9% 的读量，完整调用加速 1.15 倍；约 99% 零时省
+94.2% 的读量、加速 1.25 倍。K1024 的对应加速仅约 1.05/1.10 倍。**[板测]**
+
+上述任务体在 K1024/K2560 的 640 个读流量样本均符合以下字节模型：**[板测]**
+
+```text
+dense_read = 32*K + K + 640
+FC_read    = 64*(nnz(A) + z_last) + K + 656
+z_last    = 1 if A[K-1] == 0 else 0
+```
+
+`K` 是激活读取，640/656 是该任务体对齐后的命令读取，末项处理至多增加
+64-byte 权重读取。50% 零时两者字节数接近，FC 的 filtered packets 仍为
+1446，对比 dense 的 805。这里计数器选择 read、REQ+RSP，packet 数不是
+字面上的 AXI burst 数。**[板测]**
+
+全非零输入下，DDR 从 2112 降到 1068 MHz，FC 硬件提交区间从 32.667 增至
+34.709 µs；NPU 从 1 GHz 降到 600 MHz 则增至 45.793 µs。这里的硬件区间包含
+配置、读取和计算，不能当作独立 MAC 周期。**[板测]**
+字节、packet 与频率对照表明，当前小 tile 的延迟还受 NPU 侧处理/请求流水限制，
+省下的 DDR 字节不会等比例转化成时延收益。**[推断]**
+
+#### 适用边界
+
+- 数值验收覆盖单行、16 个有效输出列；更宽输出和更少填充的布局尚未验证。
+- K9216 的当前 FC 配置超时，已恢复；这一失败配置不能证明硬件不支持该形状。
+- 未清理指针的 FP16 连续提交配置出现第 18 次超时；前置指针清理的连续稳态验收
+  目前仅覆盖 INT8。
+- 真实模型的激活零比例和端到端收益未测量，DPU 处理与请求流水成本尚未单独拆分。
+  本节为独立实验配置摘要，未集成到库的默认 GEMM 路径。
+
+### 6.8 未验证的功能
+
+deconv、dilation、pad、`surf_mode`（0–3 性能相同；在 native A 下 2/3 会静默出错）。
+**[TRM]/[板测负结果]**
 
 ---
 
